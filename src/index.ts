@@ -83,6 +83,8 @@ class Spider {
   private trainDetailReusedCount = 0;
   private trainDetailRefreshTrainNos = new Set<string>();
   private isFullRefresh = false;
+  /** 本次列表相比基线是否有增删或更新，决定是否推送新文件 */
+  private listChanged = false;
 
   private trainDetailTotal = 0;
   private trainDetailSuccessCount = 0;
@@ -206,6 +208,16 @@ class Spider {
     }
 
     // 抓取异常时上面的 finally 先落盘再抛出，不会走到这里，避免交付半成品
+    if (!this.listChanged) {
+      // 标记给 workflow，避免独立的上传步骤又把旧文件推一遍
+      fs.writeFileSync(
+        path.join(process.cwd(), "dist", ".no-change"),
+        "",
+        "utf-8",
+      );
+      console.log("[交付] 车次列表无增删更新，跳过上传");
+      return;
+    }
     if (process.env.SKIP_UPLOAD === "1") {
       console.log("[交付] SKIP_UPLOAD=1，跳过上传");
       return;
@@ -832,8 +844,6 @@ class Spider {
       Array.from(this.trainList, (train) => train.station_train_code),
     );
     const previousDetails = new Map<string, TrainDetailEntry>();
-    const previousStopped = new Map<string, StoppedTrainEntry>();
-    const previousStoppedDetails = new Map<string, TrainDetailEntry>();
 
     for (const train of previousData?.trainList ?? []) {
       if (
@@ -853,95 +863,31 @@ class Spider {
       }
       previousDetails.set(entry.train_no, entry);
     }
-    for (const entry of previousData?.stoppedDetails ?? []) {
-      if (
-        !this.isTrainCodeIncludedForTargetDate(entry.station_train_codes)
-      ) {
-        continue;
-      }
-      previousStoppedDetails.set(entry.train_no, entry);
-    }
-    const previousTrainListByNo = new Map<string, ITrain[]>();
-    for (const train of previousData?.trainList ?? []) {
-      if (
-        !this.isTrainCodeIncludedForTargetDate(train.station_train_code)
-      ) {
-        continue;
-      }
-      const entries = previousTrainListByNo.get(train.train_no) ?? [];
-      entries.push(train);
-      previousTrainListByNo.set(train.train_no, entries);
-    }
-
-    const now = new Date();
-    const retentionMs = 14 * 24 * 60 * 60 * 1000;
-    const resumedStopped = new Set<string>();
-    for (const entry of previousData?.stoppedTrains ?? []) {
-      if (
-        !this.isTrainCodeIncludedForTargetDate(entry.station_train_codes)
-      ) {
-        continue;
-      }
-      const stoppedTime = Date.parse(entry.stopped_at);
-      const stoppedAge = now.getTime() - stoppedTime;
-      const detailData =
-        entry.data ?? previousStoppedDetails.get(entry.train_no)?.data;
-      if (
-        stoppedAge >= 0 &&
-        stoppedAge < retentionMs &&
-        currentTrainNos.has(entry.train_no) &&
-        detailData?.length
-      ) {
-        this.trainDetailList.push({
-          train_no: entry.train_no,
-          station_train_codes:
-            this.trainNoToStationCodes.get(entry.train_no) ??
-            entry.station_train_codes,
-          data: detailData,
-        });
-        resumedStopped.add(entry.train_no);
-        this.trainDetailReusedCount++;
-      } else if (
-        stoppedAge >= 0 &&
-        stoppedAge < retentionMs &&
-        !currentTrainNos.has(entry.train_no)
-      ) {
-        previousStopped.set(entry.train_no, {
-          ...entry,
-          ...(detailData ? { data: detailData } : {}),
-        });
-      }
-    }
-
     const changedTrainNos = new Set<string>();
+    // 变化统计：消失的车次直接删除，只统计新增、代码变更、缺详情
+    let removedTrainNoCount = 0;
+    let addedTrainNoCount = 0;
+    let codeChangedTrainNoCount = 0;
+    let missingDetailCount = 0;
     if (previousData) {
       for (const trainNo of previousTrainCodes.keys()) {
-        if (!currentTrainNos.has(trainNo)) {
-          changedTrainNos.add(trainNo);
-          this.stopTempTrainList.push(
-            ...(previousTrainListByNo.get(trainNo) ?? []),
-          );
-          const detail = previousDetails.get(trainNo);
-          if (detail) this.stopTempTrainDetails.push(detail);
-        }
+        if (!currentTrainNos.has(trainNo)) removedTrainNoCount++;
       }
       for (const [trainNo, currentCodes] of this.trainNoToStationCodes) {
         const previousCodes = previousTrainCodes.get(trainNo);
-        const previousCodesKey = previousCodes
-          ? [...previousCodes]
-              .sort((a, b) =>
-                a.localeCompare(b, void 0, { numeric: true }),
-              )
-              .join("/")
-          : "";
-        if (
-          !resumedStopped.has(trainNo) &&
-          (!previousCodes ||
-            previousCodesKey !== currentCodes ||
-            !previousDetails.has(trainNo))
-        ) {
+        if (!previousCodes) {
+          addedTrainNoCount++;
           changedTrainNos.add(trainNo);
+          continue;
         }
+        const previousCodesKey = [...previousCodes]
+          .sort((a, b) => a.localeCompare(b, void 0, { numeric: true }))
+          .join("/");
+        const codeChanged = previousCodesKey !== currentCodes;
+        const detailMissing = !previousDetails.has(trainNo);
+        if (codeChanged) codeChangedTrainNoCount++;
+        if (detailMissing) missingDetailCount++;
+        if (codeChanged || detailMissing) changedTrainNos.add(trainNo);
       }
     }
 
@@ -974,34 +920,21 @@ class Spider {
       !previousData || changeRateRequiresFullRefresh || snapshotExpired;
     this.isFullRefresh = shouldRefreshAll;
     this.trainDetailRefreshTrainNos = shouldRefreshAll
-      ? new Set(
-          [...currentTrainNos].filter((trainNo) => !resumedStopped.has(trainNo)),
-        )
+      ? new Set(currentTrainNos)
       : new Set(
           [...changedTrainNos].filter((trainNo) =>
-            currentTrainNos.has(trainNo) && !resumedStopped.has(trainNo),
+            currentTrainNos.has(trainNo),
           ),
         );
 
-    for (const [trainNo, entry] of previousStopped) {
-      this.stoppedTrainDetails.push(entry);
-    }
-    if (previousData) {
-      for (const trainNo of previousTrainCodes.keys()) {
-        if (currentTrainNos.has(trainNo) || previousStopped.has(trainNo)) {
-          continue;
-        }
-        const previousDetail = previousDetails.get(trainNo);
-        this.stoppedTrainDetails.push({
-          train_no: trainNo,
-          station_train_codes:
-            previousDetail?.station_train_codes ??
-            [...(previousTrainCodes.get(trainNo) ?? [])].join("/"),
-          stopped_at: now.toISOString(),
-          ...(previousDetail ? { data: previousDetail.data } : {}),
-        });
-      }
-    }
+    // 是否需要用新文件覆盖服务端：列表有增删、代码变更、缺详情，或需要全量刷新
+    this.listChanged =
+      shouldRefreshAll ||
+      !previousData ||
+      addedTrainNoCount > 0 ||
+      removedTrainNoCount > 0 ||
+      codeChangedTrainNoCount > 0 ||
+      missingDetailCount > 0;
 
     const refreshMode = shouldRefreshAll ? "全量抓取" : "增量抓取";
     const changeReason = previousData
@@ -1017,7 +950,6 @@ class Spider {
     );
 
     for (const train of this.trainListFilteredByTrainNo) {
-      if (resumedStopped.has(train.train_no)) continue;
       if (this.trainDetailRefreshTrainNos.has(train.train_no)) continue;
       const previousDetail = previousDetails.get(train.train_no);
       if (!previousDetail) continue;
@@ -1031,7 +963,7 @@ class Spider {
     }
 
     console.log(
-      `[停运] 本次新转停运 ${this.stopTempTrainList.length} 条；保留中的停运记录 ${this.stoppedTrainDetails.length} 条（14 天后自动清理）`,
+      `[变化] 新增 ${addedTrainNoCount} 个车次号、移除 ${removedTrainNoCount} 个、代码变更 ${codeChangedTrainNoCount} 个、缺详情 ${missingDetailCount} 个 → ${this.listChanged ? "将推送新文件" : "无变化，跳过上传"}`,
     );
   };
 
